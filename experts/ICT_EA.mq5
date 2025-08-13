@@ -28,10 +28,14 @@ input int    InpATRPeriod = 14;                // ATR for displacement
 input double InpMinDispATRMult = 1.2;          // Min body >= ATR*mult
 input int    InpMinFVGPoints = 10;             // Min FVG size (points)
 input int    InpCancelAfterBars = 5;           // Cancel pending after N bars
+input int    InpFVGLookback = 50;              // Look back N bars to find latest FVG
+input int    InpSweepLookback = 5;             // Accept sweep within last K bars
+input bool   InpUseLatestFVG = true;           // Use most recent FVG in lookback
 
 // Filters
 input bool   InpRequireMSS = true;             // Require Market Structure Shift
 input bool   InpUseOBFilter = true;            // FVG CE must lie in last opposing OB
+input bool   InpAllowWithoutOB = true;         // If OB not found, allow entry with FVG
 input bool   InpUseMitigation = true;          // Require CE in OB body (not only wick)
 input bool   InpUseBreakerFilter = false;      // Require presence of recent broken OB
 
@@ -41,6 +45,7 @@ input double InpTP_R = 2.0;                    // TP in R multiples
 input bool   InpBEat1R = true;                 // Move SL to BE at 1R
 input int    InpSlippage = 10;                 // Max slippage
 input int    InpDeviationPoints = 20;          // Deviation in points for CTrade
+input bool   InpMarketOnTimeout = false;       // Market entry if limit not filled by expire
 
 // Visualization
 input bool   InpDrawObjects = true;             // Draw FVG and OB rectangles on chart
@@ -291,6 +296,48 @@ bool GetLastOpposingOB(const MqlRates &r[], bool for_long, int search_from, int 
   return false;
 }
 
+// Scan for most recent FVG within lookback
+bool FindLatestFVG(const MqlRates &r[], bool for_long, int lookback, FVG &out)
+{
+  out.ok=false; out.low=out.high=out.ce=0; out.index=-1;
+  int start = 1; int end = MathMin(lookback, ArraySize(r)-3);
+  for(int i=start; i<=end; i++){
+    if(for_long){
+      if(r[i].low > r[i+2].high){
+        double low=r[i+2].high, high=r[i].low;
+        if((high-low)/SymbolInfoDouble(_Symbol,SYMBOL_POINT) >= InpMinFVGPoints){
+          out.ok=true; out.low=low; out.high=high; out.ce=(low+high)/2.0; out.index=i;
+          if(InpUseLatestFVG) return true; // take nearest first
+        }
+      }
+    } else {
+      if(r[i+2].low > r[i].high){
+        double high=r[i+2].low, low=r[i].high;
+        if((high-low)/SymbolInfoDouble(_Symbol,SYMBOL_POINT) >= InpMinFVGPoints){
+          out.ok=true; out.low=low; out.high=high; out.ce=(low+high)/2.0; out.index=i;
+          if(InpUseLatestFVG) return true;
+        }
+      }
+    }
+  }
+  return out.ok;
+}
+
+// Sweep within K bars
+bool HasSweepWindow(const MqlRates &r[], bool for_long, int window, int &swing_idx, double &swing_px)
+{
+  for(int off=1; off<=window; off++){
+    if(for_long){
+      swing_idx = FindSwingLow(r, InpSwingLen+2, InpLookbackBars, InpSwingLen);
+      if(swing_idx!=-1){ swing_px=r[swing_idx].low; if(r[off].low < swing_px && r[off].close > swing_px) return true; }
+    } else {
+      swing_idx = FindSwingHigh(r, InpSwingLen+2, InpLookbackBars, InpSwingLen);
+      if(swing_idx!=-1){ swing_px=r[swing_idx].high; if(r[off].high > swing_px && r[off].close < swing_px) return true; }
+    }
+  }
+  return false;
+}
+
 bool HasRecentBrokenOB(const MqlRates &r[], bool for_long, int bars_range)
 {
   // crude: look for opposing OB then check a full close beyond its extreme
@@ -371,7 +418,18 @@ double CalcVolumeByRisk(double entry, double sl)
 void CancelIdeaIfExpired()
 {
   if(!idea.active) return;
-  if(TimeCurrent()>=idea.expire){ idea.active=false; }
+  if(TimeCurrent()>=idea.expire){
+    if(InpMarketOnTimeout){
+      // try market order with current price and previously set SL/TP
+      trade.SetDeviationInPoints(InpDeviationPoints);
+      double vol = CalcVolumeByRisk(idea.entry, idea.sl);
+      bool ok=false;
+      if(idea.is_long){ ok = trade.Buy(vol, _Symbol, 0.0, idea.sl, idea.tp, "ICT mkt on timeout"); }
+      else            { ok = trade.Sell(vol, _Symbol, 0.0, idea.sl, idea.tp, "ICT mkt on timeout"); }
+      if(InpDebugVerbose) Print("MarketOnTimeout:", ok);
+    }
+    idea.active=false;
+  }
 }
 
 void PlacePendingIfNeeded()
@@ -436,43 +494,50 @@ void EvaluateSignals()
   // Long side
   if(bias>=0){
     int sw_idx; double sw_px;
-    if(HasSweep(r, true, sw_idx, sw_px) && HasMSSAndDisplacement(r,true,atr)){
-      FVG f; if(FindBullFVG(r,f)){
-        if(InpDrawObjects) DrawFVG(true, f.low, f.high);
-        // OB/Mitigation
-        double ob_lo=0.0, ob_hi=0.0; bool obok=true; bool brk_ok=true;
-        if(InpUseOBFilter){ obok = GetLastOpposingOB(r, true, 2, 20, ob_lo, ob_hi, InpUseMitigation);
-          if(obok){ if(!(f.ce>=ob_lo && f.ce<=ob_hi)) obok=false; }
-        }
-        if(InpUseBreakerFilter){ brk_ok = HasRecentBrokenOB(r,true,30); }
-        if(obok && brk_ok){
-          if(InpDrawObjects && obok) DrawOB(true, ob_lo, ob_hi);
-          double entry = f.ce;
-          double sl = sw_px - PipsToPrice(2); // small buffer
-          double rr = MathAbs(entry - sl);
-          if(rr>0){ double tp = entry + InpTP_R*rr; idea.active=true; idea.is_long=true; idea.entry=entry; idea.sl=sl; idea.tp=tp; idea.expire = iTime(_Symbol, InpLTF, 0) + InpCancelAfterBars*PeriodSeconds(InpLTF); }
-        }
+    bool swept = HasSweepWindow(r,true,InpSweepLookback,sw_idx,sw_px);
+    bool mss_ok = HasMSSAndDisplacement(r,true,atr);
+    if(!InpRequireMSS) mss_ok = (atr>0);
+    FVG f; bool fvg_ok = FindLatestFVG(r,true,InpFVGLookback,f);
+    if(swept && mss_ok && fvg_ok){
+      if(InpDrawObjects) DrawFVG(true, f.low, f.high);
+      bool obok=true; bool have_ob=false; double ob_lo=0.0, ob_hi=0.0; bool brk_ok=true;
+      if(InpUseOBFilter){
+        have_ob = GetLastOpposingOB(r, true, 2, 20, ob_lo, ob_hi, InpUseMitigation);
+        if(have_ob){ if(!(f.ce>=ob_lo && f.ce<=ob_hi)) obok=false; }
+        else { obok = InpAllowWithoutOB; }
+      }
+      if(InpUseBreakerFilter){ brk_ok = HasRecentBrokenOB(r,true,30); }
+      if(obok && brk_ok){
+        if(InpDrawObjects && have_ob) DrawOB(true, ob_lo, ob_hi);
+        double entry = f.ce;
+        double sl = sw_px - PipsToPrice(2); // small buffer
+        double rr = MathAbs(entry - sl);
+        if(rr>0){ double tp = entry + InpTP_R*rr; idea.active=true; idea.is_long=true; idea.entry=entry; idea.sl=sl; idea.tp=tp; idea.expire = iTime(_Symbol, InpLTF, 0) + InpCancelAfterBars*PeriodSeconds(InpLTF); }
       }
     }
   }
   // Short side
   if(bias<=0){
     int sw_idx; double sw_px;
-    if(HasSweep(r, false, sw_idx, sw_px) && HasMSSAndDisplacement(r,false,atr)){
-      FVG f; if(FindBearFVG(r,f)){
-        if(InpDrawObjects) DrawFVG(false, f.low, f.high);
-        double ob_lo=0.0, ob_hi=0.0; bool obok=true; bool brk_ok=true;
-        if(InpUseOBFilter){ obok = GetLastOpposingOB(r, false, 2, 20, ob_lo, ob_hi, InpUseMitigation);
-          if(obok){ if(!(f.ce>=ob_lo && f.ce<=ob_hi)) obok=false; }
-        }
-        if(InpUseBreakerFilter){ brk_ok = HasRecentBrokenOB(r,false,30); }
-        if(obok && brk_ok){
-          if(InpDrawObjects && obok) DrawOB(false, ob_lo, ob_hi);
-          double entry = f.ce;
-          double sl = sw_px + PipsToPrice(2);
-          double rr = MathAbs(entry - sl);
-          if(rr>0){ double tp = entry - InpTP_R*rr; idea.active=true; idea.is_long=false; idea.entry=entry; idea.sl=sl; idea.tp=tp; idea.expire = iTime(_Symbol, InpLTF, 0) + InpCancelAfterBars*PeriodSeconds(InpLTF); }
-        }
+    bool swept = HasSweepWindow(r,false,InpSweepLookback,sw_idx,sw_px);
+    bool mss_ok = HasMSSAndDisplacement(r,false,atr);
+    if(!InpRequireMSS) mss_ok = (atr>0);
+    FVG f; bool fvg_ok = FindLatestFVG(r,false,InpFVGLookback,f);
+    if(swept && mss_ok && fvg_ok){
+      if(InpDrawObjects) DrawFVG(false, f.low, f.high);
+      bool obok=true; bool have_ob=false; double ob_lo=0.0, ob_hi=0.0; bool brk_ok=true;
+      if(InpUseOBFilter){
+        have_ob = GetLastOpposingOB(r, false, 2, 20, ob_lo, ob_hi, InpUseMitigation);
+        if(have_ob){ if(!(f.ce>=ob_lo && f.ce<=ob_hi)) obok=false; }
+        else { obok = InpAllowWithoutOB; }
+      }
+      if(InpUseBreakerFilter){ brk_ok = HasRecentBrokenOB(r,false,30); }
+      if(obok && brk_ok){
+        if(InpDrawObjects && have_ob) DrawOB(false, ob_lo, ob_hi);
+        double entry = f.ce;
+        double sl = sw_px + PipsToPrice(2);
+        double rr = MathAbs(entry - sl);
+        if(rr>0){ double tp = entry - InpTP_R*rr; idea.active=true; idea.is_long=false; idea.entry=entry; idea.sl=sl; idea.tp=tp; idea.expire = iTime(_Symbol, InpLTF, 0) + InpCancelAfterBars*PeriodSeconds(InpLTF); }
       }
     }
   }
